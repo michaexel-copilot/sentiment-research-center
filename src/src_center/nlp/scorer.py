@@ -102,7 +102,7 @@ def score_llm(assets: list[Asset], pending: pd.DataFrame) -> int:
     return n
 
 
-def score(assets: list[Asset]) -> int:
+def score(assets: list[Asset], vader: bool = False) -> int:
     """Score every not-yet-scored text of the given assets (capped per asset). Returns the number scored."""
     tcfg = config.settings()["texts"]
     scored = set(db.query_df("SELECT DISTINCT asset_key FROM text_scores")["asset_key"])
@@ -113,6 +113,6 @@ def score(assets: list[Asset]) -> int:
                          db.unscored_texts(old, tcfg["max_per_asset_per_day"])], ignore_index=True)
     if pending.empty:
         return 0
-    if config.llm_provider() == "none":
+    if vader or config.llm_provider() == "none":
         return score_vader(assets, pending)
     return score_llm(assets, pending)

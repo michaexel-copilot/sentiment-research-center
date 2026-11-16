@@ -84,6 +84,26 @@ def history(asset: Asset, limit: int = 15) -> list[dict[str, Any]]:
             for _, r in df.iterrows()]
 
 
+def _finish(report: RunReport, t0: float, failed: bool = False) -> None:
+    """Close the `runs` row and publish the dashboard snapshot. A failed snapshot makes the run `partial`, never `ok`."""
+    cost = db.query_df("SELECT coalesce(sum(cost_usd), 0) AS c FROM llm_usage WHERE run_id = ?", [report.run_id])
+    report.cost_usd = float(cost.iloc[0]["c"])
+    report.seconds = round(time.time() - t0, 1)
+
+    def write() -> None:
+        status = "failed" if failed else "ok" if not report.errors else "partial"
+        db.execute("UPDATE runs SET finished_at = ?, status = ?, n_failed = ?, errors = ? WHERE run_id = ?",
+                   [utcnow(), status, len(report.errors), json.dumps(report.errors), report.run_id])
+
+    write()
+    try:
+        db.publish_snapshot()  # the dashboard reads this copy, never the live database
+    except Exception as exc:  # noqa: BLE001 - the run's results are stored either way
+        log.error("dashboard snapshot not updated: %s", exc)
+        report.errors["snapshot"] = str(exc)
+        write()
+
+
 def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool = True,
         skip_ingest: bool = False, workers: int | None = None) -> RunReport:
     t0 = time.time()
@@ -134,9 +154,22 @@ def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool =
         report.scored_texts = scorer.score(ok)
     except Exception as exc:  # noqa: BLE001
         log.error("scoring failed: %s", exc)
-        report.errors["scoring"] = str(exc)
         if isinstance(exc, llm.LLMSetupError):
-            raise
+            if (config.env("SRC_LLM_FALLBACK") or "").strip().lower() == "vader":
+                # Opt-in: keep the run alive with lower-quality VADER scores; marked partial via errors.
+                log.warning("LLM setup failed (%s); falling back to VADER (SRC_LLM_FALLBACK=vader)", exc)
+                report.errors["scoring_fallback"] = f"LLM unavailable, scored with VADER: {exc}"
+                try:
+                    report.scored_texts = scorer.score(ok, vader=True)
+                except Exception as exc2:  # noqa: BLE001
+                    log.error("VADER fallback failed: %s", exc2)
+                    report.errors["scoring"] = str(exc2)
+            else:
+                report.errors["scoring"] = str(exc)
+                _finish(report, t0, failed=True)  # record the run and publish the snapshot before aborting
+                raise
+        else:
+            report.errors["scoring"] = str(exc)
 
     # 4. features + signal
     jobs, charts_svg = [], {}
@@ -178,14 +211,5 @@ def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool =
         report.signals[a.key] = sig["signal"]
     render.close_browser()
 
-    cost = db.query_df("SELECT coalesce(sum(cost_usd), 0) AS c FROM llm_usage WHERE run_id = ?", [report.run_id])
-    report.cost_usd = float(cost.iloc[0]["c"])
-    report.seconds = round(time.time() - t0, 1)
-    db.execute("UPDATE runs SET finished_at = ?, status = ?, n_failed = ?, errors = ? WHERE run_id = ?",
-               [utcnow(), "ok" if not report.errors else "partial", len(report.errors),
-                json.dumps(report.errors), report.run_id])
-    try:
-        db.publish_snapshot()  # the dashboard reads this copy, never the live database
-    except Exception as exc:  # noqa: BLE001 - the run's results are stored either way
-        log.error("dashboard snapshot not updated: %s", exc)
+    _finish(report, t0)
     return report
