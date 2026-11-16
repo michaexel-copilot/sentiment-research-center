@@ -78,7 +78,7 @@ def run(
         typer.echo(f"  {key:<16} {sig:<10} {out.get('onepager_pdf') or out.get('onepager_html', '')}")
     for key, err in report.errors.items():
         typer.echo(f"  ! {key}: {err}", err=True)
-    if "snapshot" in report.errors or "scoring" in report.errors:
+    if {"snapshot", "scoring", "scoring_fallback"} & report.errors.keys():
         raise typer.Exit(1)  # let systemd show the run as failed
 
 

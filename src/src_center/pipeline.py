@@ -84,34 +84,61 @@ def history(asset: Asset, limit: int = 15) -> list[dict[str, Any]]:
             for _, r in df.iterrows()]
 
 
-def _finish(report: RunReport, t0: float, failed: bool = False) -> None:
-    """Close the `runs` row and publish the dashboard snapshot. A failed snapshot makes the run `partial`, never `ok`."""
-    cost = db.query_df("SELECT coalesce(sum(cost_usd), 0) AS c FROM llm_usage WHERE run_id = ?", [report.run_id])
-    report.cost_usd = float(cost.iloc[0]["c"])
-    report.seconds = round(time.time() - t0, 1)
+_NON_ASSET_KEYS = {"snapshot", "scoring", "scoring_fallback", "run"}
 
+
+def _finish(report: RunReport, t0: float, failed: bool = False) -> None:
+    """Close the `runs` row and publish the dashboard snapshot. A failed snapshot makes the run `partial`, never `ok`.
+
+    Never raises an `Exception` (own errors are logged), so it cannot mask the error of an aborted run, and a failing
+    `runs` write does not prevent the snapshot attempt.
+    """
     def write() -> None:
         status = "failed" if failed else "ok" if not report.errors else "partial"
+        n_failed = sum(1 for k in report.errors if k not in _NON_ASSET_KEYS)
         db.execute("UPDATE runs SET finished_at = ?, status = ?, n_failed = ?, errors = ? WHERE run_id = ?",
-                   [utcnow(), status, len(report.errors), json.dumps(report.errors), report.run_id])
+                   [utcnow(), status, n_failed, json.dumps(report.errors), report.run_id])
 
-    write()
+    try:
+        cost = db.query_df("SELECT coalesce(sum(cost_usd), 0) AS c FROM llm_usage WHERE run_id = ?", [report.run_id])
+        report.cost_usd = float(cost.iloc[0]["c"])
+        report.seconds = round(time.time() - t0, 1)
+        write()
+    except Exception as exc:  # noqa: BLE001 - still try to publish the snapshot
+        log.error("could not close run %s: %s", report.run_id, exc)
     try:
         db.publish_snapshot()  # the dashboard reads this copy, never the live database
     except Exception as exc:  # noqa: BLE001 - the run's results are stored either way
         log.error("dashboard snapshot not updated: %s", exc)
         report.errors["snapshot"] = str(exc)
-        write()
+        try:
+            write()
+        except Exception as exc2:  # noqa: BLE001
+            log.error("could not record snapshot failure: %s", exc2)
 
 
 def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool = True,
         skip_ingest: bool = False, workers: int | None = None) -> RunReport:
     t0 = time.time()
     report = RunReport(run_id=llm.RUN_ID, scope=scope, assets=len(assets))
-    day = date.today().isoformat()
     http.reset_breakers()
     db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, NULL, ?, 'running', ?, 0, NULL)",
                [report.run_id, utcnow(), scope, len(assets)])
+    try:
+        _stages(report, assets, single_asset, pdf, skip_ingest, workers)
+    except BaseException as exc:  # incl. KeyboardInterrupt/SIGTERM: never leave the run 'running' or the snapshot stale
+        if not isinstance(exc, llm.LLMSetupError):
+            report.errors.setdefault("run", type(exc).__name__)  # type only: no paths or secrets in the DB
+        log.error("run aborted: %s: %s", type(exc).__name__, exc)
+        _finish(report, t0, failed=True)
+        raise
+    _finish(report, t0)
+    return report
+
+
+def _stages(report: RunReport, assets: list[Asset], single_asset: bool, pdf: bool, skip_ingest: bool,
+            workers: int | None) -> None:
+    day = date.today().isoformat()
 
     # 1. market context (once per asset class)
     if not skip_ingest:
@@ -155,9 +182,13 @@ def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool =
     except Exception as exc:  # noqa: BLE001
         log.error("scoring failed: %s", exc)
         if isinstance(exc, llm.LLMSetupError):
-            if (config.env("SRC_LLM_FALLBACK") or "").strip().lower() == "vader":
+            fallback = (config.env("SRC_LLM_FALLBACK") or "").strip().lower()
+            if fallback and fallback != "vader":
+                log.warning("unknown SRC_LLM_FALLBACK=%r (only 'vader' is supported); no fallback", fallback)
+            if fallback == "vader":
                 # Opt-in: keep the run alive with lower-quality VADER scores; marked partial via errors.
-                log.warning("LLM setup failed (%s); falling back to VADER (SRC_LLM_FALLBACK=vader)", exc)
+                log.warning("LLM login/setup failed (%s): scoring with VADER instead (SRC_LLM_FALLBACK=vader). "
+                            "Fix the LLM login; scores are of lower quality.", exc)
                 report.errors["scoring_fallback"] = f"LLM unavailable, scored with VADER: {exc}"
                 try:
                     report.scored_texts = scorer.score(ok, vader=True)
@@ -166,8 +197,7 @@ def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool =
                     report.errors["scoring"] = str(exc2)
             else:
                 report.errors["scoring"] = str(exc)
-                _finish(report, t0, failed=True)  # record the run and publish the snapshot before aborting
-                raise
+                raise  # run() records the failure and publishes the snapshot
         else:
             report.errors["scoring"] = str(exc)
 
@@ -210,6 +240,3 @@ def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool =
             log.error("render failed for %s: %s", a.symbol, exc)
         report.signals[a.key] = sig["signal"]
     render.close_browser()
-
-    _finish(report, t0)
-    return report
