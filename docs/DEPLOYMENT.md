@@ -87,6 +87,20 @@ src-center claude auth status     # "loggedIn": true, "authMethod": "claude.ai"
 
 Until then, LLM scoring fails with "Claude Code is not logged in". Each deploy prints the login state at the end. The login is kept across deploys.
 
+## Run status, exit code and VADER fallback
+
+Every run closes its row in the `runs` table and republishes the dashboard snapshot, also when it aborts (including SIGTERM or Ctrl-C). Statuses:
+
+| Status | Meaning |
+|---|---|
+| `ok` | No errors. |
+| `partial` | Finished, but `runs.errors` is not empty (failed assets, failed snapshot, or VADER fallback used). |
+| `failed` | Aborted, e.g. Claude Code not logged in, or an unexpected exception (`errors.run` holds the exception type). |
+
+`src-center run` exits with 1 if `errors` contains `snapshot`, `scoring` or `scoring_fallback`, so systemd shows the unit as failed. An aborted run also exits non-zero.
+
+`SRC_LLM_FALLBACK=vader` (optional, in the service environment file `/etc/sentiment-research-center/env`) lets a run continue with lower-quality VADER scores when the Claude Code login is missing or expired, instead of aborting. The run is then `partial`, logs a warning and exits 1, so the expired login stays visible. Any other value is ignored with a warning.
+
 ## Everyday operations
 
 All commands run in the container (`ssh root@192.168.178.10`, then `pct enter 108`):
