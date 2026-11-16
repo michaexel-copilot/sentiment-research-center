@@ -126,7 +126,7 @@ def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool =
                [report.run_id, utcnow(), scope, len(assets)])
     try:
         _stages(report, assets, single_asset, pdf, skip_ingest, workers)
-    except BaseException as exc:  # incl. KeyboardInterrupt/SIGTERM: never leave the run 'running' or the snapshot stale
+    except BaseException as exc:  # incl. KeyboardInterrupt (no SIGTERM handler): never leave the run 'running' or the snapshot stale
         if not isinstance(exc, llm.LLMSetupError):
             report.errors.setdefault("run", type(exc).__name__)  # type only: no paths or secrets in the DB
         log.error("run aborted: %s: %s", type(exc).__name__, exc)

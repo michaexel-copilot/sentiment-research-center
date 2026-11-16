@@ -89,7 +89,7 @@ Until then, LLM scoring fails with "Claude Code is not logged in". Each deploy p
 
 ## Run status, exit code and VADER fallback
 
-Every run closes its row in the `runs` table and republishes the dashboard snapshot, also when it aborts (including SIGTERM or Ctrl-C). Statuses:
+Every run closes its row in the `runs` table and republishes the dashboard snapshot, also when it aborts through an exception or Ctrl-C (KeyboardInterrupt). On SIGTERM or timeout (systemd `TimeoutStartSec`) there is no signal handler, so the `runs` row stays `running`. Statuses:
 
 | Status | Meaning |
 |---|---|
