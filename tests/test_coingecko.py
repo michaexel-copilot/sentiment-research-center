@@ -300,3 +300,32 @@ def test_s1_cli_setup_installs_filter(monkeypatch):
     monkeypatch.setenv("SRC_LLM_PROVIDER", "none")
     cli._setup(False, False)
     assert any(isinstance(f, http.RedactLogFilter) for f in logging.getLogger("urllib3.connectionpool").filters)
+
+
+# --- S2: redact before shortening; URL-encoded variants -------------------------------------------
+
+def test_s2_secret_at_truncation_boundary_leaves_no_fragment(monkeypatch):
+    secret = "CG-test-demo-00000000000000"
+    body = "x" * (http.MAX_BODY - 15) + " " + secret + " tail"
+    monkeypatch.setattr(http, "session", lambda: StubSession(400, body, "text/html"))
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get(NORMAL + "/ping", headers={"x-cg-demo-api-key": secret})
+    text = str(ei.value)
+    assert "CG-test" not in text and "00000000" not in text and "<redacted>" in text
+
+
+def test_s2_secret_in_json_message_at_boundary(monkeypatch):
+    secret = "CG-test-demo-00000000000000"
+    body = '{"error_message": "' + "m" * (http.MAX_MESSAGE - 12) + " " + secret + '"}'
+    monkeypatch.setattr(http, "session", lambda: StubSession(400, body))
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get(NORMAL + "/ping", headers={"x-cg-demo-api-key": secret})
+    assert "CG-test" not in str(ei.value) and "0000000" not in str(ei.value)
+
+
+def test_s2_url_encoded_variants_are_redacted():
+    from urllib.parse import quote, quote_plus
+    secret = "ab+/=cd ef-12345"
+    for variant in (secret, quote(secret, safe=""), quote(secret), quote_plus(secret)):
+        out = http._redact(f"body {variant} end", [secret])
+        assert out == "body <redacted> end", variant

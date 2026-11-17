@@ -12,7 +12,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -60,15 +60,19 @@ def _clean(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _error_detail(resp: requests.Response | None) -> str:
-    """Error code and message from an error response body, for the log. Never raises."""
+def _error_detail(resp: requests.Response | None, secrets: Iterable[str] = ()) -> str:
+    """Error code and message from an error response body, for the log. Never raises.
+
+    Secrets are redacted before the text is shortened, so a mirrored key cannot survive as a fragment.
+    """
+    secrets = list(secrets)
     try:
         if resp is None:
             return ""
         try:
             data = resp.json()
         except ValueError:
-            body = _clean(resp.text or "", MAX_BODY)
+            body = _clean(_redact(resp.text or "", secrets), MAX_BODY)
             return f'body="{body}"' if body else ""
         if not isinstance(data, dict):
             return ""
@@ -80,7 +84,7 @@ def _error_detail(resp: requests.Response | None) -> str:
         if code is not None and isinstance(code, (int, str)):
             parts.append(f"error_code={_clean(str(code), 20)}")
         if message:
-            parts.append(f'message="{_clean(message, MAX_MESSAGE)}"')
+            parts.append(f'message="{_clean(_redact(message, secrets), MAX_MESSAGE)}"')
         return " ".join(parts)
     except Exception:  # noqa: BLE001 - a log helper must never mask the real error
         return ""
@@ -90,7 +94,9 @@ def _redact(text: str, secrets: Iterable[str]) -> str:
     """Replace secret values (>= 8 chars) and values of secret-looking query parameters by <redacted>."""
     for secret in secrets:
         if isinstance(secret, str) and len(secret.strip()) >= MIN_SECRET_LEN:
-            text = text.replace(secret.strip(), "<redacted>")
+            value = secret.strip()
+            for variant in {value, quote(value, safe=""), quote(value), quote_plus(value)}:
+                text = text.replace(variant, "<redacted>")
     return _SECRET_QUERY.sub(r"\g<1><redacted>", text)
 
 
@@ -182,11 +188,12 @@ def get(url: str, params: dict | None = None, headers: dict | None = None, ttl: 
         resp.raise_for_status()
     except requests.RequestException as exc:
         _failures[host] = _failures.get(host, 0) + 1
+        secrets = _secrets(headers, params)
         msg = f"GET {url} failed: {exc}"
-        if detail := _error_detail(getattr(exc, "response", None)):
+        if detail := _error_detail(getattr(exc, "response", None), secrets):
             msg += f" [{detail}]"
         # from None: the original HTTPError text carries the full URL (with query) into DEBUG tracebacks
-        raise SourceUnavailable(_redact(msg, _secrets(headers, params))) from None
+        raise SourceUnavailable(_redact(msg, secrets)) from None
     if as_json:
         try:
             data = resp.json()
