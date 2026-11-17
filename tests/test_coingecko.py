@@ -71,6 +71,10 @@ class Recorder:
         self.calls.append((url, dict(headers or {})))
         if url.endswith("/coins/markets"):
             return [{"id": "monero", "current_price": 1.0}]
+        if url.endswith("/simple/price"):
+            return {"other-coin": {"usd": 2.0}}
+        if url.endswith("/search"):
+            return {"coins": [{"symbol": "XMR", "name": "Monero", "id": "monero", "market_cap_rank": 20}]}
         if "/market_chart" in url:
             return {"prices": [[1700000000000, 1.0]], "total_volumes": [[1700000000000, 2.0]]}
         if url.endswith("/global"):
@@ -90,6 +94,10 @@ def _run_calls(monkeypatch):
     except (http.SourceUnavailable, AttributeError, KeyError):
         pass  # the stub has no /coins/<id> body; the call itself is what is recorded
     prices._reference_price(asset)
+    # a coin missing from /coins/markets falls back to /simple/price
+    prices._reference_price(Asset("OTH", "Other", "crypto", coingecko_id="other-coin"))
+    builders._excluded_coin_ids()
+    builders._adhoc_lookup("XMR", "crypto")  # /search
     return [c for c in rec.calls if "coingecko.com" in c[0]]
 
 
@@ -98,7 +106,10 @@ def test_t2_call_sites_follow_environment_without_reload(monkeypatch):
     for other in CASES[:3]:
         _env(monkeypatch, other[1], other[2])
         cg = _run_calls(monkeypatch)
-        assert len(cg) == 5
+        endpoints = {url.removeprefix(other[3]) for url, _ in cg}
+        assert {"/global", "/simple/price", "/search", "/coins/markets", "/coins/monero"} <= endpoints
+        assert any("/market_chart" in e for e in endpoints)
+        assert sum(1 for url, _ in cg if url.endswith("/coins/markets")) >= 3  # snapshot, reference price, categories
         for url, hdrs in cg:
             assert url.startswith(other[3] + "/")
             assert hdrs == other[4]
