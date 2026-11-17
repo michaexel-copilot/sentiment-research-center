@@ -25,6 +25,7 @@ from .reports import charts, render
 from .scoring import signal as signal_engine
 from .storage import db
 from .timeutil import utcnow
+from .universe.builders import coingecko_access
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +123,7 @@ def run(assets: list[Asset], scope: str, single_asset: bool = False, pdf: bool =
     t0 = time.time()
     report = RunReport(run_id=llm.RUN_ID, scope=scope, assets=len(assets))
     http.reset_breakers()
+    log.info("CoinGecko access: %s", coingecko_access())
     db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, NULL, ?, 'running', ?, 0, NULL)",
                [report.run_id, utcnow(), scope, len(assets)])
     try:
