@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -97,6 +98,39 @@ def _secrets(headers: dict | None, params: dict | None) -> list[str]:
     values = [str(v) for v in (headers or {}).values()]
     values += [str(v) for k, v in (params or {}).items() if _SECRET_NAME.search(str(k))]
     return values
+
+
+def _known_secrets() -> list[str]:
+    """Values of environment variables whose names look like secrets (API keys, tokens, passwords)."""
+    return [v for k, v in os.environ.items() if _SECRET_NAME.search(k) and len(v.strip()) >= MIN_SECRET_LEN]
+
+
+class RedactLogFilter(logging.Filter):
+    """Redacts known secrets and secret-looking query values from urllib3 log records (message and args).
+
+    urllib3 logs 'Retrying ... : /path?token=...' at WARNING, which bypasses the redaction in `get`.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not record.name.startswith("urllib3"):
+            return True
+        try:
+            msg = record.getMessage()
+            redacted = _redact(msg, _known_secrets())
+            if redacted != msg:
+                record.msg, record.args = redacted, None
+        except Exception:  # noqa: BLE001 - a log filter must never break logging
+            record.msg, record.args = "<log message withheld: redaction failed>", None
+        return True
+
+
+def install_log_redaction() -> None:
+    """Attach the filter to the urllib3 loggers and all root handlers (idempotent). Call after logging setup."""
+    targets: list[logging.Filterer] = [logging.getLogger(n) for n in ("urllib3", "urllib3.connectionpool")]
+    targets += logging.getLogger().handlers
+    for target in targets:
+        if not any(isinstance(f, RedactLogFilter) for f in target.filters):
+            target.addFilter(RedactLogFilter())
 
 
 def session() -> requests.Session:

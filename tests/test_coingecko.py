@@ -1,4 +1,5 @@
 """CoinGecko access by key type (ADR-001) and error details in SourceUnavailable (ADR-002). Offline, placeholder keys only."""
+import logging
 import pytest
 
 from src_center import http
@@ -254,3 +255,48 @@ def test_failure_counter_and_breaker_unchanged(monkeypatch):
             http.get(NORMAL + "/ping")
     with pytest.raises(http.SourceUnavailable, match="disabled for this run"):
         http.get(NORMAL + "/ping")
+
+
+# --- S1: urllib3 retry warnings must not carry secrets into the log -----------------------------
+
+FINN = "finnhub-test-token-000000"
+RETRY_URL = f"/api/v1/company-news?symbol=AAPL&token={FINN}"
+
+
+def test_s1_filter_redacts_message_and_args():
+    flt = http.RedactLogFilter()
+    rec = logging.LogRecord("urllib3.connectionpool", logging.WARNING, __file__, 1,
+                            "Retrying (%r) after connection broken by '%r': %s", ("Retry(total=2)", "Timeout()", RETRY_URL), None)
+    assert flt.filter(rec) is True
+    text = rec.getMessage()
+    assert FINN not in text and "token=<redacted>" in text and "symbol=AAPL" in text
+
+
+def test_s1_filter_redacts_known_env_secret_without_query_name(monkeypatch):
+    monkeypatch.setenv("SOME_SERVICE_API_KEY", "envsecret-000000")
+    rec = logging.LogRecord("urllib3.connectionpool", logging.WARNING, __file__, 1, "path %s", ("/x?sig=envsecret-000000",), None)
+    http.RedactLogFilter().filter(rec)
+    assert "envsecret-000000" not in rec.getMessage()
+
+
+def test_s1_filter_leaves_other_loggers_alone():
+    rec = logging.LogRecord("src_center.other", logging.INFO, __file__, 1, "x?token=%s", ("abcdefgh12345",), None)
+    http.RedactLogFilter().filter(rec)
+    assert rec.getMessage() == "x?token=abcdefgh12345"
+
+
+def test_s1_installed_filter_protects_urllib3_logger(caplog):
+    http.install_log_redaction()
+    http.install_log_redaction()  # idempotent
+    pool = logging.getLogger("urllib3.connectionpool")
+    assert sum(isinstance(f, http.RedactLogFilter) for f in pool.filters) == 1
+    with caplog.at_level("WARNING"):
+        pool.warning("Retrying (%r) after connection broken by '%r': %s", "Retry(total=2)", "Timeout()", RETRY_URL)
+    assert "Retrying" in caplog.text and FINN not in caplog.text and "token=<redacted>" in caplog.text
+
+
+def test_s1_cli_setup_installs_filter(monkeypatch):
+    from src_center import cli
+    monkeypatch.setenv("SRC_LLM_PROVIDER", "none")
+    cli._setup(False, False)
+    assert any(isinstance(f, http.RedactLogFilter) for f in logging.getLogger("urllib3.connectionpool").filters)
