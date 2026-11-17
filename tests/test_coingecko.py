@@ -194,10 +194,7 @@ def test_t4_access_is_logged_per_refresh(monkeypatch, caplog):
     monkeypatch.setattr(builders, "sp500", lambda: [])
     monkeypatch.setattr(builders, "nasdaq100", lambda: [])
     with caplog.at_level("INFO"):
-        try:
-            builders.refresh(["crypto100"])
-        except Exception:  # noqa: BLE001 - only the log line is under test
-            pass
+        builders.refresh(["crypto100"])
     assert "CoinGecko access: pro" in caplog.text
     assert PRO not in caplog.text
 
