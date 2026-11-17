@@ -255,8 +255,11 @@ def test_t6_non_json_branch_is_redacted(monkeypatch):
 
     monkeypatch.setattr(http, "session", lambda: Page())
     with pytest.raises(http.SourceUnavailable) as ei:
-        http.get("https://x.test/a", params={"api_key": "secretvalue123"}, headers={"X-Auth": "headersecret1"})
-    assert "non-JSON" in str(ei.value)
+        http.get("https://x.test/a?api_key=secretvalue123&h=headersecret1", params={"api_key": "secretvalue123"},
+                 headers={"X-Auth": "headersecret1", "X-Echo": "x"})
+    text = str(ei.value)
+    assert "non-JSON" in text
+    assert "secretvalue123" not in text and "headersecret1" not in text
 
 
 def test_failure_counter_and_breaker_unchanged(monkeypatch):
