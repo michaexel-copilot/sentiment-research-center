@@ -46,13 +46,35 @@ notepad .env
 |---|---|---|---|
 | `OPENROUTER_API_KEY` | Only with `llm.provider: openrouter` | LLM text scoring and narratives (DeepSeek). The default provider `claude` uses your logged-in Claude Code instead | [openrouter.ai/keys](https://openrouter.ai/keys). Add credit at [openrouter.ai/settings/credits](https://openrouter.ai/settings/credits); $5 lasts about a month |
 | `FINNHUB_API_KEY` | Recommended | Company news for stocks (adds ~60 articles per stock) | Free at [finnhub.io/register](https://finnhub.io/register) |
-| `COINGECKO_DEMO_API_KEY` | Recommended | Crypto prices and metadata. Without it, requests are throttled to ~10/min | Free "Demo" key at [coingecko.com/en/developers/dashboard](https://www.coingecko.com/en/developers/dashboard) |
+| `COINGECKO_DEMO_API_KEY` | Recommended | Crypto prices and metadata. Without any key, requests are throttled to ~10/min. Only a **Demo** key belongs here (see "CoinGecko access" below) | Free "Demo" key at [coingecko.com/en/developers/dashboard](https://www.coingecko.com/en/developers/dashboard) |
+| `COINGECKO_PRO_API_KEY` | Optional | Paid CoinGecko plan only. If set, it wins over the Demo key and requests go to the Pro host | Your paid plan at [coingecko.com/en/developers/dashboard](https://www.coingecko.com/en/developers/dashboard) |
 | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | Optional | Reddit posts. Access requires Reddit's approval under its Responsible Builder Policy | [reddit.com/prefs/apps](https://www.reddit.com/prefs/apps) once approved (type "script", redirect URI `http://localhost:8080`) |
 | `SRC_USER_AGENT` | Optional | Contact string sent to public APIs | Put your own name or email in it |
 
 Sources whose keys are missing switch off automatically. Bluesky, Google News, Yahoo and the crypto RSS feeds need no key.
 
 `.env` is excluded from git (`.gitignore`), so keys never end up in the repository.
+
+### CoinGecko access
+
+CoinGecko keys are bound to a host and a header. The project picks them on every call from the variables that are set (surrounding whitespace is ignored):
+
+| Variable set | Host | Header | Log line |
+|---|---|---|---|
+| `COINGECKO_PRO_API_KEY` (with or without Demo key) | Pro host (`pro-api.coingecko.com`) | `x-cg-pro-api-key` | `CoinGecko access: pro` |
+| only `COINGECKO_DEMO_API_KEY` | normal host (`api.coingecko.com`) | `x-cg-demo-api-key` | `CoinGecko access: demo` |
+| neither | normal host | none | `CoinGecko access: keyless` |
+
+- **Order:** Pro key, then Demo key, then no key. A set Pro key always wins.
+- **Which type is yours:** the prefix `CG-` is used by Demo and Pro keys alike, so it does not tell them apart. Put a key under `COINGECKO_DEMO_API_KEY` only if it is a Demo key from the free plan.
+- **Do not set `COINGECKO_PRO_API_KEY` unless the key is a valid Pro key.** An invalid or Demo key there sends every call to the Pro host.
+- **Normal case in production:** a Demo key in `COINGECKO_DEMO_API_KEY`, no Pro key. The expected log line is `CoinGecko access: demo`.
+- **Check:** the line is logged once per run (`src run`) and for `src universe`. It names the type, never the key.
+- The key is sent only as a header, never in the URL.
+
+### Credentials in logs
+
+Error messages and log lines are redacted: key values from the environment and secret-looking query parameters appear as `<redacted>`. This covers the `SourceUnavailable` text (run log, `runs.errors`) and the `urllib3` retry warnings. Keep keys in headers (as the project does) and do not paste unredacted logs into tickets without checking them. A value under a neutral parameter name that is not a known environment key cannot be recognised and stays visible.
 
 **No LLM yet?** Add `--no-llm` to any `run` command. Scoring then uses the offline VADER word-list and a templated summary. That's good for trying the pipeline out, but the signals are unreliable (VADER reads most finance headlines as positive).
 
@@ -186,7 +208,9 @@ With the default provider `claude`, models and effort live under `llm.claude` (e
 | `failed to remove file ... src.exe: Access denied` during `uv sync` | The dashboard or a pipeline run is still using the environment. Stop it (Ctrl+C) and retry |
 | `Too Many Requests. Rate limited` for stocks | Yahoo throttles bursts. Runs retry automatically after 15/45/90 s. If stocks still fail, run again later |
 | `market caps known for only x%` during `src universe` | Same Yahoo throttling. The previous observed list is kept; retry later |
-| CoinGecko `429` errors | Add the free `COINGECKO_DEMO_API_KEY` |
+| CoinGecko `429` errors | Add the free `COINGECKO_DEMO_API_KEY`. Failed calls (for example `400`) also count against the rate limit, so fix the cause of any `400` first |
+| CoinGecko `400 Client Error` with `error_code=10010` in the message | A **Pro** key is sent to the normal host, typically because it was entered as `COINGECKO_DEMO_API_KEY`. Check the line `CoinGecko access: <type>` in the run log. Fix: either use a real Demo key under `COINGECKO_DEMO_API_KEY`, or, if the key is a Pro key, move it to `COINGECKO_PRO_API_KEY` and remove it from the Demo variable |
+| CoinGecko `error_code=10011` in the message | Per CoinGecko's documentation (not reproduced with a call): a **Demo** key is sent to the Pro host. Cause is usually a Demo key under `COINGECKO_PRO_API_KEY`. Move it to `COINGECKO_DEMO_API_KEY` and unset the Pro variable. TODO: the exact CoinGecko message text for 10011 has not been observed |
 | `stocktwits failed ... 403` | Normal: StockTwits blocks automated access, so the source switches itself off for the run |
 | One-pager PDF missing, "PDF rendering failed" | Run `uv run playwright install chromium` |
 | Dashboard is empty or shows old results | It shows the last completed run. Reload (F5) after the run finishes. If there's still nothing, run `uv run src run -u observed` once |
