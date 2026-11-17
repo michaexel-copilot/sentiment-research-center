@@ -353,3 +353,28 @@ def test_s3_param_without_secret_value_is_kept(monkeypatch):
     with pytest.raises(http.SourceUnavailable) as ei:
         http.get("https://x.test/a", params={"sig": "plainvalue"})
     assert "sig=plainvalue" in str(ei.value)
+
+
+# --- Review 1: throttle interval follows the access type at call time -----------------------------
+
+@pytest.mark.parametrize("pro,demo,expected", [
+    (None, None, 6.5), (None, DEMO, 2.2), (None, " \r", 6.5), (None, DEMO + "\r", 2.2), ("", "", 6.5),
+])
+def test_review1_interval_follows_environment_at_call_time(monkeypatch, pro, demo, expected):
+    _env(monkeypatch, pro, demo)
+    assert http._coingecko_interval() == expected
+
+
+def test_review1_throttle_uses_callable_interval(monkeypatch):
+    waits = []
+    monkeypatch.setitem(http.HOST_INTERVALS, "api.coingecko.com", http._coingecko_interval)
+    monkeypatch.setattr(http.time, "sleep", waits.append)
+    _env(monkeypatch, demo=DEMO)
+    http._host_last.clear()
+    http._throttle("api.coingecko.com")
+    http._throttle("api.coingecko.com")
+    assert waits and 0 < waits[-1] <= 2.2
+    _env(monkeypatch)  # key removed in the same process: the longer interval applies
+    waits.clear()
+    http._throttle("api.coingecko.com")
+    assert waits and 2.2 < waits[-1] <= 6.5

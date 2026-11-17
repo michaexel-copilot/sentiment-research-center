@@ -22,11 +22,17 @@ from . import config
 
 log = logging.getLogger(__name__)
 
-# Minimum seconds between requests per host (free-tier friendly).
+def _coingecko_interval() -> float:
+    """Interval for api.coingecko.com, evaluated per call from the same source as the access type."""
+    from .universe import builders  # lazy: builders imports this module
+    return 2.2 if builders.coingecko_access() == "demo" else 6.5
+
+
+# Minimum seconds between requests per host (free-tier friendly). A value may be a callable returning seconds.
 HOST_INTERVALS = {
     # keyless CoinGecko allows ~10 calls/min; a free demo key (COINGECKO_DEMO_API_KEY) allows 30/min
     "pro-api.coingecko.com": 0.5,
-    "api.coingecko.com": 2.2 if config.env("COINGECKO_DEMO_API_KEY") else 6.5,
+    "api.coingecko.com": _coingecko_interval,
     "oauth.reddit.com": 0.7,
     "api.bsky.app": 0.5,
     "news.google.com": 1.0,
@@ -159,6 +165,8 @@ def session() -> requests.Session:
 
 def _throttle(host: str) -> None:
     interval = HOST_INTERVALS.get(host, 0.2)
+    if callable(interval):
+        interval = interval()
     with _global_lock:
         lock = _host_locks.setdefault(host, threading.Lock())
     with lock:
