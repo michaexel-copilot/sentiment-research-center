@@ -245,6 +245,12 @@ def test_t6_query_redaction_without_known_secret():
     assert http._redact("short usd", ["usd"]) == "short usd"  # < 8 chars are not replaced by value
 
 
+def test_n1_prefix_secret_does_not_leave_remainder_of_longer_secret():
+    short, long_ = "PLATZHALT", "PLATZHALTERabc123"
+    for order in ([short, long_], [long_, short]):
+        assert http._redact("k=" + long_ + " end", order) == "k=<redacted> end"
+
+
 def test_t6_non_json_branch_is_redacted(monkeypatch):
     class Page(StubSession):
         def get(self, url, params=None, headers=None, timeout=None):

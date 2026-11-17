@@ -98,11 +98,11 @@ def _error_detail(resp: requests.Response | None, secrets: Iterable[str] = ()) -
 
 def _redact(text: str, secrets: Iterable[str]) -> str:
     """Replace secret values (>= 8 chars) and values of secret-looking query parameters by <redacted>."""
-    for secret in secrets:
-        if isinstance(secret, str) and len(secret.strip()) >= MIN_SECRET_LEN:
-            value = secret.strip()
-            for variant in {value, quote(value, safe=""), quote(value), quote_plus(value)}:
-                text = text.replace(variant, "<redacted>")
+    values = {s.strip() for s in secrets if isinstance(s, str) and len(s.strip()) >= MIN_SECRET_LEN}
+    # longest first: a secret that is a substring of another must not leave a remainder of the longer one
+    for value in sorted(values, key=len, reverse=True):
+        for variant in sorted({value, quote(value, safe=""), quote(value), quote_plus(value)}, key=len, reverse=True):
+            text = text.replace(variant, "<redacted>")
     return _SECRET_QUERY.sub(r"\g<1><redacted>", text)
 
 
