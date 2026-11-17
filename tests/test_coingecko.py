@@ -319,7 +319,28 @@ def test_s1_filter_leaves_other_loggers_alone():
     assert rec.getMessage() == "x?token=abcdefgh12345"
 
 
-def test_s1_installed_filter_protects_urllib3_logger(caplog):
+@pytest.fixture
+def restore_logging():
+    """Undo what install_log_redaction/cli._setup leave behind: filters and levels of loggers and root handlers."""
+    names = ("urllib3", "urllib3.connectionpool", "yfinance", "peewee", "matplotlib", "httpx", "httpx2", "openai")
+    root = logging.getLogger()
+    loggers = [logging.getLogger(n) for n in names]
+    levels = [lg.level for lg in loggers]
+    filters = {id(t): (t, list(t.filters)) for t in loggers + [root] + root.handlers}
+    handlers = list(root.handlers)
+    root_level = root.level
+    yield
+    for h in list(root.handlers):
+        if h not in handlers:
+            root.removeHandler(h)
+    for t, saved in filters.values():
+        t.filters[:] = saved
+    for lg, lvl in zip(loggers, levels):
+        lg.setLevel(lvl)
+    root.setLevel(root_level)
+
+
+def test_s1_installed_filter_protects_urllib3_logger(caplog, restore_logging):
     http.install_log_redaction()
     http.install_log_redaction()  # idempotent
     pool = logging.getLogger("urllib3.connectionpool")
@@ -329,11 +350,34 @@ def test_s1_installed_filter_protects_urllib3_logger(caplog):
     assert "Retrying" in caplog.text and FINN not in caplog.text and "token=<redacted>" in caplog.text
 
 
-def test_s1_cli_setup_installs_filter(monkeypatch):
+def test_s1_cli_setup_installs_filter(monkeypatch, restore_logging):
     from src_center import cli
     monkeypatch.setenv("SRC_LLM_PROVIDER", "none")
     cli._setup(False, False)
     assert any(isinstance(f, http.RedactLogFilter) for f in logging.getLogger("urllib3.connectionpool").filters)
+
+
+def test_s1_real_connection_error_retry_lines_carry_no_secret(monkeypatch, caplog, restore_logging):
+    """Real urllib3 retries against a closed local port: the placeholder must not appear in any log line or the error."""
+    import socket
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+    import requests
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]  # closed again on leaving the block: nothing listens
+    secret = "retry-probe-secret-000000"
+    s = requests.Session()
+    s.mount("http://", HTTPAdapter(max_retries=Retry(total=2, backoff_factor=0, allowed_methods=("GET",))))
+    monkeypatch.setattr(http, "session", lambda: s)
+    http.install_log_redaction()
+    with caplog.at_level("DEBUG", logger="urllib3"):
+        with pytest.raises(http.SourceUnavailable) as ei:
+            http.get(f"http://127.0.0.1:{port}/api?symbol=AAPL&token={secret}", timeout=1)
+    retry_lines = [r.getMessage() for r in caplog.records if "Retrying" in r.getMessage()]
+    assert len(retry_lines) == 2
+    assert all(secret not in line and "token=<redacted>" in line for line in retry_lines)
+    assert secret not in caplog.text and secret not in str(ei.value)
 
 
 # --- S2: redact before shortening; URL-encoded variants -------------------------------------------
