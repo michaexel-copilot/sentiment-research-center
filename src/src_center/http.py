@@ -100,10 +100,15 @@ def _redact(text: str, secrets: Iterable[str]) -> str:
     return _SECRET_QUERY.sub(r"\g<1><redacted>", text)
 
 
-def _secrets(headers: dict | None, params: dict | None) -> list[str]:
+def _secrets(headers: dict | None, params: dict | None, extra: Iterable[str] = ()) -> list[str]:
+    """Values to redact: header values, params with secret-looking names, explicit extras, known env secrets.
+
+    The env secrets also catch a secret passed under any parameter name (e.g. sig=<key>).
+    """
     values = [str(v) for v in (headers or {}).values()]
     values += [str(v) for k, v in (params or {}).items() if _SECRET_NAME.search(str(k))]
-    return values
+    values += [str(v) for v in extra]
+    return values + _known_secrets()
 
 
 def _known_secrets() -> list[str]:
@@ -171,8 +176,13 @@ def _cache_file(url: str, params: dict | None) -> Path:
 
 
 def get(url: str, params: dict | None = None, headers: dict | None = None, ttl: float = 0,
-        as_json: bool = True, timeout: float = 20) -> Any:
-    """GET with throttling and optional TTL cache (seconds). Raises SourceUnavailable when the host's breaker is open."""
+        as_json: bool = True, timeout: float = 20, secrets: Iterable[str] = ()) -> Any:
+    """GET with throttling and optional TTL cache (seconds). Raises SourceUnavailable when the host's breaker is open.
+
+    Keys belong in headers. `secrets` lists further values to redact from error messages (e.g. a signature
+    passed under a parameter name the redaction does not recognise).
+    """
+    extra = list(secrets)
     host = urlparse(url).netloc
     if _failures.get(host, 0) >= BREAKER_THRESHOLD:
         raise SourceUnavailable(f"{host} disabled for this run after repeated failures")
@@ -188,7 +198,7 @@ def get(url: str, params: dict | None = None, headers: dict | None = None, ttl: 
         resp.raise_for_status()
     except requests.RequestException as exc:
         _failures[host] = _failures.get(host, 0) + 1
-        secrets = _secrets(headers, params)
+        secrets = _secrets(headers, params, extra)
         msg = f"GET {url} failed: {exc}"
         if detail := _error_detail(getattr(exc, "response", None), secrets):
             msg += f" [{detail}]"
@@ -200,7 +210,7 @@ def get(url: str, params: dict | None = None, headers: dict | None = None, ttl: 
         except ValueError as exc:  # HTML block/captcha pages served with status 200
             _failures[host] = _failures.get(host, 0) + 1
             raise SourceUnavailable(_redact(f"GET {url} returned non-JSON ({resp.headers.get('content-type')})",
-                                            _secrets(headers, params))) from exc
+                                            _secrets(headers, params, extra))) from exc
     else:
         data = resp.text
     _failures[host] = 0

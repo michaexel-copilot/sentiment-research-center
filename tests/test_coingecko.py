@@ -329,3 +329,27 @@ def test_s2_url_encoded_variants_are_redacted():
     for variant in (secret, quote(secret, safe=""), quote(secret), quote_plus(secret)):
         out = http._redact(f"body {variant} end", [secret])
         assert out == "body <redacted> end", variant
+
+
+# --- S3: secret values are redacted whatever the parameter is called -----------------------------
+
+def test_s3_env_secret_under_neutral_param_name_is_redacted(monkeypatch):
+    monkeypatch.setenv("FINNHUB_API_KEY", FINN)
+    monkeypatch.setattr(http, "session", lambda: StubSession(401, '{"error": "bad"}'))
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get("https://finnhub.io/api/v1/x", params={"symbol": "AAPL", "sig": FINN})
+    assert FINN not in str(ei.value) and "symbol=AAPL" in str(ei.value)
+
+
+def test_s3_explicit_secrets_argument(monkeypatch):
+    monkeypatch.setattr(http, "session", lambda: StubSession(401, '{"error": "bad"}'))
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get("https://x.test/a", params={"sig": "sigvalue-123456"}, secrets=["sigvalue-123456"])
+    assert "sigvalue-123456" not in str(ei.value) and "<redacted>" in str(ei.value)
+
+
+def test_s3_param_without_secret_value_is_kept(monkeypatch):
+    monkeypatch.setattr(http, "session", lambda: StubSession(401, '{"error": "bad"}'))
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get("https://x.test/a", params={"sig": "plainvalue"})
+    assert "sig=plainvalue" in str(ei.value)
