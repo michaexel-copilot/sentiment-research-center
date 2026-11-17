@@ -22,6 +22,7 @@ from . import config
 
 log = logging.getLogger(__name__)
 
+
 def _coingecko_interval() -> float:
     """Interval for api.coingecko.com, evaluated per call from the same source as the access type."""
     from .universe import builders  # lazy: builders imports this module
@@ -153,8 +154,12 @@ class RedactLogFilter(logging.Filter):
 
 
 def install_log_redaction() -> None:
-    """Attach the filter to the urllib3 loggers and all root handlers (idempotent). Call after logging setup."""
-    targets: list[logging.Filterer] = [logging.getLogger(n) for n in ("urllib3", "urllib3.connectionpool")]
+    """Attach the filter to urllib3.connectionpool and all root handlers (idempotent). Call after logging setup.
+
+    A logger filter only sees records created on that very logger, not those of child loggers. The root handlers
+    therefore cover every other urllib3.* logger (e.g. urllib3.util.retry); a filter on the parent "urllib3" would do nothing.
+    """
+    targets: list[logging.Filterer] = [logging.getLogger("urllib3.connectionpool")]
     targets += logging.getLogger().handlers
     for target in targets:
         if not any(isinstance(f, RedactLogFilter) for f in target.filters):
@@ -201,7 +206,7 @@ def get(url: str, params: dict | None = None, headers: dict | None = None, ttl: 
     Keys belong in headers. `secrets` lists further values to redact from error messages (e.g. a signature
     passed under a parameter name the redaction does not recognise).
     """
-    extra = list(secrets)
+    extra_secrets = list(secrets)
     host = urlparse(url).netloc
     if _failures.get(host, 0) >= BREAKER_THRESHOLD:
         raise SourceUnavailable(f"{host} disabled for this run after repeated failures")
@@ -217,19 +222,19 @@ def get(url: str, params: dict | None = None, headers: dict | None = None, ttl: 
         resp.raise_for_status()
     except requests.RequestException as exc:
         _failures[host] = _failures.get(host, 0) + 1
-        secrets = _secrets(headers, params, extra)
+        to_redact = _secrets(headers, params, extra_secrets)
         msg = f"GET {url} failed: {exc}"
-        if detail := _error_detail(getattr(exc, "response", None), secrets):
+        if detail := _error_detail(getattr(exc, "response", None), to_redact):
             msg += f" [{detail}]"
         # from None: the original HTTPError text carries the full URL (with query) into DEBUG tracebacks
-        raise SourceUnavailable(_redact(msg, secrets)) from None
+        raise SourceUnavailable(_redact(msg, to_redact)) from None
     if as_json:
         try:
             data = resp.json()
         except ValueError as exc:  # HTML block/captcha pages served with status 200
             _failures[host] = _failures.get(host, 0) + 1
             raise SourceUnavailable(_redact(f"GET {url} returned non-JSON ({resp.headers.get('content-type')})",
-                                            _secrets(headers, params, extra))) from exc
+                                            _secrets(headers, params, extra_secrets))) from exc
     else:
         data = resp.text
     _failures[host] = 0
