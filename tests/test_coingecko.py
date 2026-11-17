@@ -109,3 +109,148 @@ def test_t2_no_stale_binding():
     import src_center.ingest.prices as pr
     for mod in (ctx, meta, pr, builders):
         assert not hasattr(mod, "COINGECKO")
+
+
+# --- ADR-002: error details and redaction -------------------------------------------------------
+
+BODY_10010 = ('{"timestamp":"2026-11-17T12:30:51.231+00:00","error_code":10010,"status":{"error_message":'
+              '"If you are using Pro API key, please change your root URL from api.coingecko.com to '
+              'pro-api.coingecko.com  Please refer here for more details"}}')
+
+
+def _response(status, body, url, content_type="application/json"):
+    import requests
+    r = requests.Response()
+    r.status_code = status
+    r._content = body.encode()
+    r.url = url
+    r.reason = {400: "Bad Request", 401: "Unauthorized", 403: "Forbidden"}.get(status, "Error")
+    r.headers["content-type"] = content_type
+    return r
+
+
+class StubSession:
+    def __init__(self, status=400, body=BODY_10010, content_type="application/json"):
+        self.status, self.body, self.content_type = status, body, content_type
+        self.calls = []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append((url, params, headers))
+        from urllib.parse import urlencode
+        full = url + ("?" + urlencode(params) if params else "")
+        return _response(self.status, self.body, full, self.content_type)
+
+
+def test_t3_400_logs_error_code_without_key(monkeypatch):
+    _env(monkeypatch, demo=DEMO)
+    stub = StubSession()
+    monkeypatch.setattr(http, "session", lambda: stub)
+    url, headers = builders.coingecko_request("/ping")
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get(url, headers=headers)
+    text = str(ei.value)
+    assert "400 Client Error" in text
+    assert "error_code=10010" in text
+    assert "pro-api.coingecko.com" in text and "If you are using Pro API key" in text
+    assert DEMO not in text
+    assert ei.value.__cause__ is None and ei.value.__suppress_context__
+
+
+def test_t3_secret_reflected_in_body_is_redacted(monkeypatch):
+    body = '{"error_code": 10002, "status": {"error_message": "Invalid key ' + DEMO + '"}}'
+    monkeypatch.setattr(http, "session", lambda: StubSession(401, body))
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get(NORMAL + "/ping", headers={"x-cg-demo-api-key": DEMO})
+    assert DEMO not in str(ei.value) and "<redacted>" in str(ei.value) and "error_code=10002" in str(ei.value)
+
+
+def test_t4_crypto_context_logs_error_code_not_key(monkeypatch, caplog):
+    _env(monkeypatch, demo=DEMO)
+    monkeypatch.setattr(http, "session", lambda: StubSession())
+    with caplog.at_level("DEBUG"):
+        out = context.crypto_context()
+    assert "btc_dominance" not in out
+    assert "error_code=10010" in caplog.text
+    assert "CoinGecko global unavailable" in caplog.text
+    assert DEMO not in caplog.text
+    assert all(DEMO not in str(r.exc_info) for r in caplog.records)
+
+
+def test_t4_access_is_logged_per_refresh(monkeypatch, caplog):
+    _env(monkeypatch, pro=PRO)
+    monkeypatch.setattr(builders, "crypto_top", lambda: [])
+    monkeypatch.setattr(builders, "sp500", lambda: [])
+    monkeypatch.setattr(builders, "nasdaq100", lambda: [])
+    with caplog.at_level("INFO"):
+        try:
+            builders.refresh(["crypto100"])
+        except Exception:  # noqa: BLE001 - only the log line is under test
+            pass
+    assert "CoinGecko access: pro" in caplog.text
+    assert PRO not in caplog.text
+
+
+def test_t5_error_detail_limits(monkeypatch):
+    html = "<html>\n  <body>" + "x" * 500 + "\r\n</body></html>"
+    d = http._error_detail(_response(403, html, NORMAL, "text/html"))
+    assert d.startswith('body="') and "\n" not in d and "\r" not in d
+    assert len(d) <= len('body=""') + http.MAX_BODY and d.endswith('…"')
+
+    nested = '{"status": {"error_code": 429, "error_message": "' + "m" * 500 + '"}}'
+    d = http._error_detail(_response(429, nested, NORMAL))
+    assert d.startswith("error_code=429 message=\"") and len(d) < 260 and "…" in d
+
+    assert http._error_detail(_response(400, "not json {", NORMAL)) == 'body="not json {"'
+    assert http._error_detail(_response(400, "", NORMAL)) == ""
+    assert http._error_detail(_response(400, "[1, 2]", NORMAL)) == ""
+    assert http._error_detail(_response(400, '{"foo": 1}', NORMAL)) == ""
+    assert http._error_detail(_response(400, '{"error": "plain"}', NORMAL)) == 'message="plain"'
+    assert http._error_detail(None) == ""
+
+    class Broken:
+        def json(self):
+            raise RuntimeError("boom")
+
+    assert http._error_detail(Broken()) == ""
+
+
+def test_t5_error_detail_strips_control_characters():
+    d = http._error_detail(_response(400, r'{"error_code": 1, "error": "a\u0000b\nc"}', NORMAL))
+    assert d == 'error_code=1 message="ab c"'
+
+
+def test_t6_query_token_redacted(monkeypatch):
+    token = "finnhub-test-token-000000"
+    monkeypatch.setattr(http, "session", lambda: StubSession(401, '{"error": "Invalid API key"}'))
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get("https://finnhub.io/api/v1/company-news", params={"symbol": "AAPL", "token": token})
+    text = str(ei.value)
+    assert token not in text and "token=<redacted>" in text and "symbol=AAPL" in text
+    assert 'message="Invalid API key"' in text
+
+
+def test_t6_query_redaction_without_known_secret():
+    msg = "GET https://x.test/a?apikey=abc&user=bob&Access_Token=zzz failed"
+    out = http._redact(msg, [])
+    assert "abc" not in out and "zzz" not in out and "user=bob" in out
+    assert http._redact("short usd", ["usd"]) == "short usd"  # < 8 chars are not replaced by value
+
+
+def test_t6_non_json_branch_is_redacted(monkeypatch):
+    class Page(StubSession):
+        def get(self, url, params=None, headers=None, timeout=None):
+            return _response(200, "<html>captcha</html>", url, "text/html")
+
+    monkeypatch.setattr(http, "session", lambda: Page())
+    with pytest.raises(http.SourceUnavailable) as ei:
+        http.get("https://x.test/a", params={"api_key": "secretvalue123"}, headers={"X-Auth": "headersecret1"})
+    assert "non-JSON" in str(ei.value)
+
+
+def test_failure_counter_and_breaker_unchanged(monkeypatch):
+    monkeypatch.setattr(http, "session", lambda: StubSession())
+    for _ in range(http.BREAKER_THRESHOLD):
+        with pytest.raises(http.SourceUnavailable):
+            http.get(NORMAL + "/ping")
+    with pytest.raises(http.SourceUnavailable, match="disabled for this run"):
+        http.get(NORMAL + "/ping")

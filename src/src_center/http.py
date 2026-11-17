@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -42,6 +44,59 @@ BREAKER_THRESHOLD = 4
 
 class SourceUnavailable(RuntimeError):
     pass
+
+
+_SECRET_NAME = re.compile(r"key|token|secret|password|auth", re.I)
+_SECRET_QUERY = re.compile(r"([?&][^=&\s]*(?:key|token|secret|password|auth)[^=&\s]*=)[^&\s]+", re.I)
+MIN_SECRET_LEN = 8
+MAX_MESSAGE = 200
+MAX_BODY = 120
+
+
+def _clean(text: str, limit: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    text = "".join(ch for ch in text if ch.isprintable())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _error_detail(resp: requests.Response | None) -> str:
+    """Error code and message from an error response body, for the log. Never raises."""
+    try:
+        if resp is None:
+            return ""
+        try:
+            data = resp.json()
+        except ValueError:
+            body = _clean(resp.text or "", MAX_BODY)
+            return f'body="{body}"' if body else ""
+        if not isinstance(data, dict):
+            return ""
+        status = data.get("status") if isinstance(data.get("status"), dict) else {}
+        code = next((v for v in (data.get("error_code"), status.get("error_code")) if v is not None), None)
+        message = next((v for v in (status.get("error_message"), data.get("error_message"), data.get("error"),
+                                    data.get("message")) if isinstance(v, str) and v.strip()), None)
+        parts = []
+        if code is not None and isinstance(code, (int, str)):
+            parts.append(f"error_code={_clean(str(code), 20)}")
+        if message:
+            parts.append(f'message="{_clean(message, MAX_MESSAGE)}"')
+        return " ".join(parts)
+    except Exception:  # noqa: BLE001 - a log helper must never mask the real error
+        return ""
+
+
+def _redact(text: str, secrets: Iterable[str]) -> str:
+    """Replace secret values (>= 8 chars) and values of secret-looking query parameters by <redacted>."""
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret.strip()) >= MIN_SECRET_LEN:
+            text = text.replace(secret.strip(), "<redacted>")
+    return _SECRET_QUERY.sub(r"\g<1><redacted>", text)
+
+
+def _secrets(headers: dict | None, params: dict | None) -> list[str]:
+    values = [str(v) for v in (headers or {}).values()]
+    values += [str(v) for k, v in (params or {}).items() if _SECRET_NAME.search(str(k))]
+    return values
 
 
 def session() -> requests.Session:
@@ -93,13 +148,18 @@ def get(url: str, params: dict | None = None, headers: dict | None = None, ttl: 
         resp.raise_for_status()
     except requests.RequestException as exc:
         _failures[host] = _failures.get(host, 0) + 1
-        raise SourceUnavailable(f"GET {url} failed: {exc}") from exc
+        msg = f"GET {url} failed: {exc}"
+        if detail := _error_detail(getattr(exc, "response", None)):
+            msg += f" [{detail}]"
+        # from None: the original HTTPError text carries the full URL (with query) into DEBUG tracebacks
+        raise SourceUnavailable(_redact(msg, _secrets(headers, params))) from None
     if as_json:
         try:
             data = resp.json()
         except ValueError as exc:  # HTML block/captcha pages served with status 200
             _failures[host] = _failures.get(host, 0) + 1
-            raise SourceUnavailable(f"GET {url} returned non-JSON ({resp.headers.get('content-type')})") from exc
+            raise SourceUnavailable(_redact(f"GET {url} returned non-JSON ({resp.headers.get('content-type')})",
+                                            _secrets(headers, params))) from exc
     else:
         data = resp.text
     _failures[host] = 0
