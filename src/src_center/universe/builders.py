@@ -16,12 +16,16 @@ from ..timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
-COINGECKO = "https://api.coingecko.com/api/v3"
+# A Pro key only works on the pro host and with its own header (the demo host answers 400, error 10010)
+COINGECKO = ("https://pro-api.coingecko.com/api/v3" if config.env("COINGECKO_PRO_API_KEY")
+             else "https://api.coingecko.com/api/v3")
 UNIVERSES = ("sp500", "nasdaq100", "crypto100")
 TOP_TAGS = {"crypto": "crypto_top", "nasdaq100": "nasdaq100_top", "sp500": "sp500_top"}
 
 
 def coingecko_headers() -> dict[str, str]:
+    if pro := config.env("COINGECKO_PRO_API_KEY"):
+        return {"x-cg-pro-api-key": pro}
     key = config.env("COINGECKO_DEMO_API_KEY")
     return {"x-cg-demo-api-key": key} if key else {}
 
