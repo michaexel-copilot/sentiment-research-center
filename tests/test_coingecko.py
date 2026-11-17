@@ -251,6 +251,23 @@ def test_n1_prefix_secret_does_not_leave_remainder_of_longer_secret():
         assert http._redact("k=" + long_ + " end", order) == "k=<redacted> end"
 
 
+def test_n2_env_secrets_by_allowlist_and_suffix_not_by_substring(monkeypatch):
+    monkeypatch.setenv("SOME_KEY_MODE", "connection")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    monkeypatch.setenv("FINNHUB_API_KEY", "finnhub-placeholder-1")
+    monkeypatch.setenv("MY_SERVICE_TOKEN", "token-placeholder-2")
+    known = http._known_secrets()
+    assert "finnhub-placeholder-1" in known and "token-placeholder-2" in known
+    assert "connection" not in known and "/tmp/ssh-agent.sock" not in known
+    assert http._redact("Retrying after connection broken: /tmp/ssh-agent.sock", known) ==         "Retrying after connection broken: /tmp/ssh-agent.sock"
+
+
+def test_n2_allowlist_covers_every_credential_variable_of_the_project():
+    for name in ("OPENROUTER_API_KEY", "FINNHUB_API_KEY", "COINGECKO_DEMO_API_KEY", "COINGECKO_PRO_API_KEY",
+                 "REDDIT_CLIENT_SECRET", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        assert name in http.KNOWN_SECRET_VARS
+
+
 def test_t6_non_json_branch_is_redacted(monkeypatch):
     class Page(StubSession):
         def get(self, url, params=None, headers=None, timeout=None):

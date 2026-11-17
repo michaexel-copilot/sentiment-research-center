@@ -117,9 +117,20 @@ def _secrets(headers: dict | None, params: dict | None, extra: Iterable[str] = (
     return values + _known_secrets()
 
 
+# Credential variables the project reads (config.py, universe/builders.py, ingest/texts.py, nlp/llm.py, .env.example).
+# REDDIT_CLIENT_ID is an identifier, not a secret, and is left out on purpose.
+KNOWN_SECRET_VARS = frozenset({
+    "OPENROUTER_API_KEY", "FINNHUB_API_KEY", "COINGECKO_DEMO_API_KEY", "COINGECKO_PRO_API_KEY",
+    "REDDIT_CLIENT_SECRET", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+})
+# Unambiguous suffixes for further credential variables (a substring such as "AUTH" in SSH_AUTH_SOCK does not count).
+_SECRET_VAR_SUFFIX = re.compile(r"_(API_KEY|TOKEN|SECRET|PASSWORD)$")
+
+
 def _known_secrets() -> list[str]:
-    """Values of environment variables whose names look like secrets (API keys, tokens, passwords)."""
-    return [v for k, v in os.environ.items() if _SECRET_NAME.search(k) and len(v.strip()) >= MIN_SECRET_LEN]
+    """Values of the credential environment variables: the allowlist plus names ending in _API_KEY/_TOKEN/_SECRET/_PASSWORD."""
+    return [v for k, v in os.environ.items()
+            if (k.upper() in KNOWN_SECRET_VARS or _SECRET_VAR_SUFFIX.search(k.upper())) and len(v.strip()) >= MIN_SECRET_LEN]
 
 
 class RedactLogFilter(logging.Filter):
