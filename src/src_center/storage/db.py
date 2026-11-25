@@ -52,6 +52,14 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     input_tokens BIGINT, output_tokens BIGINT, cache_read_tokens BIGINT, cache_write_tokens BIGINT,
     cost_usd DOUBLE
 );
+-- Per-call record of the model the CLI/provider reported and the CLI version (older rows keep NULL).
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS reported_model VARCHAR;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS cli_version VARCHAR;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS provider VARCHAR;
+-- CLI version measured at the start and end of each llm.run() (phase 'start' / 'end').
+CREATE TABLE IF NOT EXISTS llm_cli_versions (
+    ts TIMESTAMP, run_id VARCHAR, stage VARCHAR, phase VARCHAR, provider VARCHAR, version VARCHAR
+);
 CREATE TABLE IF NOT EXISTS runs (
     run_id VARCHAR PRIMARY KEY, started_at TIMESTAMP, finished_at TIMESTAMP, scope VARCHAR,
     status VARCHAR, n_assets INTEGER, n_failed INTEGER, errors VARCHAR
@@ -143,7 +151,7 @@ def execute(sql: str, params: Iterable[Any] | None = None) -> None:
         cur.execute(sql, list(params or []))
 
 
-APPEND_ONLY = {"llm_usage"}  # tables without a primary key
+APPEND_ONLY = {"llm_usage", "llm_cli_versions"}  # tables without a primary key
 
 
 def upsert_df(table: str, df: pd.DataFrame) -> int:
