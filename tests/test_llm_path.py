@@ -145,7 +145,8 @@ class FakeCLI:
             return subprocess.CompletedProcess(cmd, 1, stdout="not json", stderr="boom")
         if self.error:
             out = {"type": "result", "subtype": "success", "is_error": True, "result": self.error,
-                   "api_error_status": 429}
+                   "api_error_status": 429, "usage": {"input_tokens": 7, "output_tokens": 0},
+                   "modelUsage": {self.model: {"inputTokens": 7}} if self.model else {}}
         else:
             payload = json.loads(_response({"messages": [None, {"content": input}]}).choices[0].message.content)
             out = {"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn",
@@ -154,7 +155,7 @@ class FakeCLI:
                              "cache_creation_input_tokens": 50}}
             if self.model is not None:
                 out["modelUsage"] = {self.model: {"inputTokens": 1000, "outputTokens": 200,
-                                                  "canonicalModel": self.model}}
+                                                  "canonicalModel": "canonical-differs"}}
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(out), stderr="")
 
 
@@ -340,7 +341,8 @@ def test_b_t5_openrouter_records_provider_and_response_model(monkeypatch, caplog
 
 
 def test_b_t6_failed_calls_get_a_row_without_model(monkeypatch):
-    for kw in ({"error": "usage limit reached"}, {"mode": "invalid_json"}, {"mode": "timeout"}):
+    # L6: timeout / invalid JSON -> tokens 0, reported_model NULL
+    for kw in ({"mode": "invalid_json"}, {"mode": "timeout"}):
         db.execute("DELETE FROM llm_usage")
         _use_claude(monkeypatch, FakeCLI(**kw))
         assert llm.run(_reqs(2), "score") == {}
@@ -348,6 +350,33 @@ def test_b_t6_failed_calls_get_a_row_without_model(monkeypatch):
         assert len(usage) == 2, kw
         assert usage["reported_model"].isna().all() and (usage["input_tokens"] == 0).all()
         assert set(usage["provider"]) == {"claude"} and set(usage["cli_version"]) == {"2.1.332 (Claude Code)"}
+
+
+def test_b_t6_is_error_with_readable_json_keeps_model_and_tokens(monkeypatch):
+    db.execute("DELETE FROM llm_usage")
+    _use_claude(monkeypatch, FakeCLI(error="usage limit reached"))
+    assert llm.run(_reqs(2), "score") == {}
+    usage = db.query_df("SELECT * FROM llm_usage")
+    assert len(usage) == 2
+    assert set(usage["reported_model"]) == {"claude-opus-5-5"} and (usage["input_tokens"] == 7).all()
+
+
+def test_b_t1_reported_model_from_key_not_canonical_and_ts_is_call_end(monkeypatch):
+    from datetime import datetime, timezone
+    _use_claude(monkeypatch, FakeCLI())  # canonicalModel in the fake is "canonical-differs"
+    before = datetime.now(timezone.utc).replace(tzinfo=None)
+    llm.run(_reqs(2), "score")
+    after = datetime.now(timezone.utc).replace(tzinfo=None)
+    usage = db.query_df("SELECT * FROM llm_usage")
+    assert set(usage["reported_model"]) == {"claude-opus-5-5"}
+    assert all(before <= t.to_pydatetime() <= after for t in usage["ts"])
+
+
+def test_b_t2c_requested_equals_reported_but_not_default_no_warning(monkeypatch, caplog):
+    _use_claude(monkeypatch, FakeCLI(model="other-model"))
+    with caplog.at_level("WARNING", logger=llm.log.name):
+        llm.run(_reqs(2, model="other-model"), "score")
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 def test_b_t8_narrative_stage_is_separate(monkeypatch):

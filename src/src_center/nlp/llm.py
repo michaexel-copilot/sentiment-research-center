@@ -271,15 +271,15 @@ def _one_claude(custom_id: str, params: dict[str, Any], stage: str, cli_version:
         log.error("request %s failed (exit %s): unexpected JSON output", custom_id, proc.returncode)
         record(None)
         return None
-    if data.get("is_error") or data.get("subtype") != "success":
-        record(None)
-        log.error("request %s failed (%s): %s", custom_id, data.get("api_error_status") or data.get("subtype"),
-                  str(data.get("result", ""))[:500])
-        return None
+    # Readable JSON (also is_error): tokens from `usage`, reported model from the keys of `modelUsage` (architektur 13.7 L6).
     usage = data.get("usage") or {}
     record(extract_reported_model(data),
            (usage.get("input_tokens", 0), usage.get("output_tokens", 0),
             usage.get("cache_read_input_tokens", 0), usage.get("cache_creation_input_tokens", 0)))
+    if data.get("is_error") or data.get("subtype") != "success":
+        log.error("request %s failed (%s): %s", custom_id, data.get("api_error_status") or data.get("subtype"),
+                  str(data.get("result", ""))[:500])
+        return None
     if data.get("stop_reason") == "refusal":
         log.warning("request %s refused", custom_id)
         return None
