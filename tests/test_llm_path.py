@@ -122,7 +122,7 @@ class FakeCLI:
     """Stands in for `claude -p --output-format json --json-schema ...` and for `claude --version`.
 
     `calls` holds only the scoring calls; `--version` calls go to `version_calls`.
-    `versions`: successive `--version` outputs (the last one repeats). `model`: id reported in `modelUsage`
+    `versions`: successive `--version` outputs (the last one repeats; None = exit 1, exception = raised). `model`: id reported in `modelUsage`
     (None = no `modelUsage` field). `mode`: "ok" | "invalid_json" | "timeout"."""
 
     def __init__(self, error=None, versions=("2.1.332 (Claude Code)",), model="claude-opus-5-5", mode="ok"):
@@ -137,6 +137,10 @@ class FakeCLI:
         if cmd[1:] == ["--version"]:
             self.version_calls.append({"cmd": cmd, "env": env})
             version = self.versions[min(len(self.version_calls) - 1, len(self.versions) - 1)]
+            if isinstance(version, BaseException):  # e.g. TimeoutExpired, OSError, UnicodeDecodeError
+                raise version
+            if version is None:  # exit code != 0
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
             return subprocess.CompletedProcess(cmd, 0, stdout=version + "\n", stderr="")
         self.calls.append({"cmd": cmd, "input": input, "env": env})
         if self.mode == "timeout":
@@ -242,14 +246,14 @@ def test_b_t1_each_call_row_has_model_version_provider(monkeypatch):
 
 
 def test_b_t2_deviating_and_missing_model_warn_once(monkeypatch, caplog):
-    for model, expect in (("claude-sonnet-5-5", "reported model claude-sonnet-5-5"), (None, "3 without model id")):
+    for model, expect in (("claude-sonnet-5-5", "claude-sonnet-5-5; requested: claude-opus-5-5"), (None, "3 reported no model id")):
         db.execute("DELETE FROM llm_usage")
         caplog.clear()
         _use_claude(monkeypatch, FakeCLI(model=model))
         with caplog.at_level("WARNING", logger=llm.log.name):
             out = llm.run(_reqs(3), "score")
         assert len(out) == 3  # the run goes on
-        warnings = [r.getMessage() for r in caplog.records if "calls reported model" in r.getMessage()]
+        warnings = [r.getMessage() for r in caplog.records if "reported a different model" in r.getMessage()]
         assert len(warnings) == 1 and expect in warnings[0], warnings
         usage = db.query_df("SELECT reported_model FROM llm_usage")
         assert len(usage) == 3
@@ -257,7 +261,7 @@ def test_b_t2_deviating_and_missing_model_warn_once(monkeypatch, caplog):
             assert usage["reported_model"].isna().all()
 
 
-def test_b_t2_exact_match_no_warning(monkeypatch, caplog):
+def test_b_t2_exact_match_deviation_warns_equal_does_not(monkeypatch, caplog):
     _use_claude(monkeypatch, FakeCLI(model="claude-opus-5-5-20260101"))  # suffix is a deviation: exact comparison
     with caplog.at_level("WARNING", logger=llm.log.name):
         llm.run(_reqs(2), "score")
@@ -408,3 +412,129 @@ def test_extract_reported_model():
     assert llm.extract_reported_model({"modelUsage": {}}) is None
     assert llm.extract_reported_model({}) is None
     assert llm.extract_reported_model(None) is None
+
+
+# --- Nacharbeit Paket B (Review/Sicherheit) -------------------------------------------------------------------------
+
+def _versions_table():
+    return db.query_df("SELECT stage, phase, version FROM llm_cli_versions ORDER BY ts")
+
+
+def _wrap_cli(cli, mutate):
+    """FakeCLI whose request output (not --version) is changed by `mutate(data)`."""
+    def wrapped(cmd, input=None, env=None, **kw):
+        proc = cli(cmd, input=input, env=env, **kw)
+        if cmd[1:] != ["--version"]:
+            data = json.loads(proc.stdout)
+            mutate(data)
+            proc = subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
+        return proc
+    return wrapped
+
+
+def test_b_t3_none_at_end_warns(monkeypatch, caplog):
+    _use_claude(monkeypatch, FakeCLI(versions=("2.1.332 (Claude Code)", None)))
+    with caplog.at_level("WARNING", logger=llm.log.name):
+        llm.run(_reqs(2), "score")
+    assert any("version changed" in r.getMessage() for r in caplog.records)
+    t = _versions_table()
+    assert list(t["phase"]) == ["start", "end"]
+    assert not t["version"].isna().iloc[0] and t["version"].isna().iloc[1]
+
+
+def test_b_t3_none_at_start_row_with_null(monkeypatch):
+    _use_claude(monkeypatch, FakeCLI(versions=(None, "2.1.332 (Claude Code)")))
+    llm.run(_reqs(2), "score")
+    t = _versions_table()
+    assert list(t["phase"]) == ["start", "end"]
+    assert t["version"].isna().iloc[0] and not t["version"].isna().iloc[1]
+    assert db.query_df("SELECT cli_version FROM llm_usage")["cli_version"].isna().all()
+
+
+def test_b_t3_two_stages_four_measurements(monkeypatch):
+    _use_claude(monkeypatch, FakeCLI())
+    llm.run(_reqs(1), "score")
+    llm.run(_reqs(1), "narrative")
+    t = db.query_df("SELECT stage, phase FROM llm_cli_versions")
+    assert len(t) == 4
+    assert sorted(zip(t["stage"], t["phase"])) == [("narrative", "end"), ("narrative", "start"),
+                                                   ("score", "end"), ("score", "start")]
+
+
+def test_claude_version_error_paths(monkeypatch):
+    for bad in (None, subprocess.TimeoutExpired("claude", 1), OSError("x"),
+                UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+        monkeypatch.setattr(llm, "claude_cli", lambda: "claude")
+        monkeypatch.setattr(llm.subprocess, "run", FakeCLI(versions=(bad,)))
+        assert llm.claude_version() is None, bad
+    monkeypatch.setattr(llm, "claude_cli", lambda: None)
+    assert llm.claude_version() is None
+
+
+def test_claude_version_first_line_and_pattern(monkeypatch):
+    monkeypatch.setattr(llm, "claude_cli", lambda: "claude")
+    monkeypatch.setattr(llm.subprocess, "run", FakeCLI(versions=("2.1.332 (Claude Code)\nsecond line",)))
+    assert llm.claude_version() == "2.1.332 (Claude Code)"
+    for bad in ("hello world", "2.1.332 " + "x" * 200, "Error: something\n2.1.1", "2.1.3 (a\x1bb)"):
+        monkeypatch.setattr(llm.subprocess, "run", FakeCLI(versions=(bad,)))
+        assert llm.claude_version() is None, bad
+
+
+def test_end_measurement_and_warning_written_on_pool_exception(monkeypatch, caplog):
+    _use_claude(monkeypatch, FakeCLI())
+
+    def boom(cid, params, stage, version, calls):
+        calls.append((params["model"], "other"))
+        raise RuntimeError("pool failure")
+
+    monkeypatch.setattr(llm, "_one_claude", boom)
+    with caplog.at_level("WARNING", logger=llm.log.name):
+        try:
+            llm.run(_reqs(2), "score")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected RuntimeError")
+    assert list(_versions_table()["phase"]) == ["start", "end"]
+    assert any("reported a different model" in r.getMessage() for r in caplog.records)
+
+
+def test_b_t2b_model_usage_not_an_object_counts_as_missing(monkeypatch, caplog):
+    assert llm.extract_reported_model({"modelUsage": "claude-opus-5-5"}) is None
+    assert llm.extract_reported_model({"modelUsage": ["a"]}) is None
+    _use_claude(monkeypatch, _wrap_cli(FakeCLI(), lambda d: d.update(modelUsage="claude-opus-5-5")))
+    with caplog.at_level("WARNING", logger=llm.log.name):
+        assert len(llm.run(_reqs(2), "score")) == 2
+    assert db.query_df("SELECT reported_model FROM llm_usage")["reported_model"].isna().all()
+    assert any("2 reported no model id" in r.getMessage() for r in caplog.records)
+
+
+def test_invalid_usage_field_is_treated_like_invalid_json(monkeypatch):
+    for bad in ("text", {"input_tokens": "5"}, {"output_tokens": 1.5}, ["x"]):
+        db.execute("DELETE FROM llm_usage")
+        _use_claude(monkeypatch, _wrap_cli(FakeCLI(), lambda d, b=bad: d.update(usage=b)))
+        assert llm.run(_reqs(2), "score") == {}  # no exception, calls dropped
+        usage = db.query_df("SELECT * FROM llm_usage")
+        assert len(usage) == 2 and usage["reported_model"].isna().all() and (usage["input_tokens"] == 0).all()
+
+
+def test_decode_errors_replaced_in_both_cli_calls(monkeypatch):
+    seen = []
+    cli = FakeCLI()
+
+    def spy(cmd, **kw):
+        seen.append(kw.get("errors"))
+        return cli(cmd, **kw)
+
+    _use_claude(monkeypatch, spy)
+    llm.run(_reqs(1), "score")
+    assert len(seen) == 3 and set(seen) == {"replace"}  # --version twice and the request itself
+
+
+def test_log_output_sanitises_control_characters(monkeypatch, caplog):
+    _use_claude(monkeypatch, FakeCLI(model="evil\nFAKE LOG LINE\x1b[31m"))
+    with caplog.at_level("WARNING", logger=llm.log.name):
+        llm.run(_reqs(1), "score")
+    msgs = [r.getMessage() for r in caplog.records]
+    assert msgs and all("\n" not in m and "\x1b" not in m for m in msgs)
+    assert db.query_df("SELECT reported_model FROM llm_usage")["reported_model"].iloc[0].startswith("evil\n")
