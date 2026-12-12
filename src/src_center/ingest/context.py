@@ -10,7 +10,7 @@ import pandas as pd
 
 from .. import http
 from ..storage import db
-from ..universe.builders import COINGECKO, coingecko_headers
+from ..universe.builders import coingecko_request
 from ..timeutil import utcnow
 
 log = logging.getLogger(__name__)
@@ -70,7 +70,8 @@ def crypto_context() -> dict[str, Any]:
     except (http.SourceUnavailable, KeyError, IndexError) as exc:
         log.info("crypto fear & greed unavailable: %s", exc)
     try:
-        g = http.get(f"{COINGECKO}/global", headers=coingecko_headers(), ttl=3600)["data"]
+        url, headers = coingecko_request("/global")
+        g = http.get(url, headers=headers, ttl=3600)["data"]
         out["btc_dominance"] = round(g["market_cap_percentage"]["btc"], 2)
         out["total_mcap_change_24h_pct"] = round(g["market_cap_change_percentage_24h_usd"], 2)
     except (http.SourceUnavailable, KeyError) as exc:

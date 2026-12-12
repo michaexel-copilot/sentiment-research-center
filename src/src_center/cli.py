@@ -22,6 +22,8 @@ def _setup(verbose: bool, no_llm: bool) -> None:
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s", datefmt="%H:%M:%S")
     for noisy in ("urllib3", "yfinance", "peewee", "matplotlib", "httpx", "httpx2", "openai"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    from . import http
+    http.install_log_redaction()  # urllib3 retry warnings carry the URL with query (e.g. Finnhub token)
     if no_llm:
         os.environ["SRC_LLM_PROVIDER"] = "none"
 

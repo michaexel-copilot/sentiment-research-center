@@ -16,18 +16,38 @@ from ..timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
-# A Pro key only works on the pro host and with its own header (the demo host answers 400, error 10010)
-COINGECKO = ("https://pro-api.coingecko.com/api/v3" if config.env("COINGECKO_PRO_API_KEY")
-             else "https://api.coingecko.com/api/v3")
+COINGECKO_BASE = "https://api.coingecko.com/api/v3"
+COINGECKO_PRO_BASE = "https://pro-api.coingecko.com/api/v3"
 UNIVERSES = ("sp500", "nasdaq100", "crypto100")
 TOP_TAGS = {"crypto": "crypto_top", "nasdaq100": "nasdaq100_top", "sp500": "sp500_top"}
 
 
+def _key(name: str) -> str | None:
+    return (config.env(name) or "").strip() or None
+
+
+def coingecko_request(path: str) -> tuple[str, dict[str, str]]:
+    """URL and headers for a CoinGecko call, chosen by key type on every call (no import-time state).
+
+    A Pro key only works on the pro host with its own header (the normal host answers 400, error 10010).
+    Order: Pro key, Demo key, no key. The key is sent only as a header, never as a query parameter.
+    """
+    if pro := _key("COINGECKO_PRO_API_KEY"):
+        return COINGECKO_PRO_BASE + path, {"x-cg-pro-api-key": pro}
+    if demo := _key("COINGECKO_DEMO_API_KEY"):
+        return COINGECKO_BASE + path, {"x-cg-demo-api-key": demo}
+    return COINGECKO_BASE + path, {}
+
+
+def coingecko_access() -> str:
+    """'pro', 'demo' or 'keyless' (never the key itself), for the run log."""
+    if _key("COINGECKO_PRO_API_KEY"):
+        return "pro"
+    return "demo" if _key("COINGECKO_DEMO_API_KEY") else "keyless"
+
+
 def coingecko_headers() -> dict[str, str]:
-    if pro := config.env("COINGECKO_PRO_API_KEY"):
-        return {"x-cg-pro-api-key": pro}
-    key = config.env("COINGECKO_DEMO_API_KEY")
-    return {"x-cg-demo-api-key": key} if key else {}
+    return coingecko_request("")[1]
 
 
 def _wiki_tables(url: str) -> list[pd.DataFrame]:
@@ -79,7 +99,8 @@ def _excluded_coin_ids() -> set[str]:
     ids: set[str] = set()
     for cat in config.settings()["universe"]["crypto_exclude_categories"]:
         try:
-            coins = http.get(f"{COINGECKO}/coins/markets", ttl=7 * 86400, headers=coingecko_headers(),
+            url, headers = coingecko_request("/coins/markets")
+            coins = http.get(url, ttl=7 * 86400, headers=headers,
                              params={"vs_currency": "usd", "category": cat, "per_page": 250, "page": 1})
             ids.update(c["id"] for c in coins)
         except http.SourceUnavailable as exc:
@@ -89,7 +110,8 @@ def _excluded_coin_ids() -> set[str]:
 
 def market_snapshot() -> list[dict]:
     """Top-250 coins by market cap (cached 1h; also the reference price source for price sanity checks)."""
-    return http.get(f"{COINGECKO}/coins/markets", ttl=3600, headers=coingecko_headers(),
+    url, headers = coingecko_request("/coins/markets")
+    return http.get(url, ttl=3600, headers=headers,
                     params={"vs_currency": "usd", "order": "market_cap_desc", "per_page": 250, "page": 1,
                             "price_change_percentage": "24h,7d,30d"})
 
@@ -124,6 +146,7 @@ def crypto_top(n: int | None = None) -> list[Asset]:
 def refresh(which: list[str] | None = None) -> dict[str, int]:
     """Rebuild universes and persist them to the assets table. Returns counts per universe."""
     which = which or list(UNIVERSES)
+    log.info("CoinGecko access: %s", coingecko_access())
     merged: dict[str, Asset] = {}
     counts: dict[str, int] = {}
     builders = {"sp500": sp500, "nasdaq100": nasdaq100, "crypto100": crypto_top}
@@ -290,7 +313,8 @@ def _adhoc_lookup(symbol: str, asset_class: str | None) -> Asset:
             return Asset(symbol=symbol, name=info.get("longName") or info.get("shortName") or symbol,
                          asset_class="stock", sector=info.get("sector"))
     if asset_class != "stock":
-        res = http.get(f"{COINGECKO}/search", params={"query": symbol}, headers=coingecko_headers(), ttl=86400)
+        url, headers = coingecko_request("/search")
+        res = http.get(url, params={"query": symbol}, headers=headers, ttl=86400)
         coins = [c for c in res.get("coins", []) if c["symbol"].upper() == symbol]
         if coins:
             best = min(coins, key=lambda c: c.get("market_cap_rank") or 10**9)

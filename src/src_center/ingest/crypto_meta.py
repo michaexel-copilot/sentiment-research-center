@@ -9,7 +9,7 @@ from typing import Any
 from .. import http
 from ..models import Asset
 from ..storage import db
-from ..universe.builders import COINGECKO, coingecko_headers
+from ..universe.builders import coingecko_request
 from ..timeutil import utcnow
 
 log = logging.getLogger(__name__)
@@ -21,7 +21,8 @@ LLAMA = "https://api.llama.fi"
 def coingecko(asset: Asset) -> dict[str, Any]:
     if not asset.coingecko_id:
         return {}
-    c = http.get(f"{COINGECKO}/coins/{asset.coingecko_id}", headers=coingecko_headers(), ttl=6 * 3600, params={
+    url, headers = coingecko_request(f"/coins/{asset.coingecko_id}")
+    c = http.get(url, headers=headers, ttl=6 * 3600, params={
         "localization": "false", "tickers": "false", "market_data": "true",
         "community_data": "true", "developer_data": "true", "sparkline": "false"})
     md = c.get("market_data") or {}

@@ -11,7 +11,7 @@ import pandas as pd
 from .. import http
 from ..models import Asset
 from ..storage import db
-from ..universe.builders import COINGECKO, coingecko_headers, market_snapshot
+from ..universe.builders import coingecko_request, market_snapshot
 from ..timeutil import utcnow
 
 log = logging.getLogger(__name__)
@@ -80,7 +80,8 @@ def _binance_klines(symbol: str, start: datetime) -> pd.DataFrame:
 
 
 def _coingecko_chart(coin_id: str, days: int) -> pd.DataFrame:
-    data = http.get(f"{COINGECKO}/coins/{coin_id}/market_chart", headers=coingecko_headers(),
+    url, headers = coingecko_request(f"/coins/{coin_id}/market_chart")
+    data = http.get(url, headers=headers,
                     params={"vs_currency": "usd", "days": min(days, 365), "interval": "daily"})
     px = pd.DataFrame(data["prices"], columns=["t", "close"])
     vol = pd.DataFrame(data["total_volumes"], columns=["t", "volume"])
@@ -97,7 +98,8 @@ def _reference_price(asset: Asset) -> float | None:
     try:
         coin = next((c for c in market_snapshot() if c["id"] == asset.coingecko_id), None)
         if coin is None:
-            coin = http.get(f"{COINGECKO}/simple/price", headers=coingecko_headers(), ttl=3600,
+            url, headers = coingecko_request("/simple/price")
+            coin = http.get(url, headers=headers, ttl=3600,
                             params={"ids": asset.coingecko_id, "vs_currencies": "usd"}).get(asset.coingecko_id, {})
             return coin.get("usd")
         return coin.get("current_price")
