@@ -109,12 +109,60 @@ def _cost(model: str, usage: Any) -> float:
 
 
 def _log_usage(stage: str, model: str, input_tokens: int, output_tokens: int, cache_read: int, cache_write: int,
-               cost: float) -> None:
+               cost: float, *, provider: str | None = None, reported_model: str | None = None,
+               cli_version: str | None = None) -> None:
     db.upsert_df("llm_usage", pd.DataFrame([{
         "ts": utcnow(), "run_id": RUN_ID, "stage": stage, "model": model, "batch": False,
         "input_tokens": input_tokens, "output_tokens": output_tokens,
         "cache_read_tokens": cache_read, "cache_write_tokens": cache_write, "cost_usd": cost,
+        "reported_model": reported_model, "cli_version": cli_version, "provider": provider,
     }]))
+
+
+def _log_version(stage: str, phase: str, provider: str, version: str | None) -> None:
+    db.upsert_df("llm_cli_versions", pd.DataFrame([{
+        "ts": utcnow(), "run_id": RUN_ID, "stage": stage, "phase": phase, "provider": provider, "version": version,
+    }]))
+
+
+_VERSION_RE = re.compile(r"^\d+(?:\.\d+)+[\w.+-]*(?: \([\w .-]{1,40}\))?$")
+
+
+def _safe(value: Any) -> str:
+    """For log output only: control characters and line breaks replaced (the stored value stays unchanged)."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", str(value))[:200]
+
+
+def claude_version() -> str | None:
+    """Output of `claude --version` (e.g. "2.1.332 (Claude Code)"), or None (with a warning) if it can't be read."""
+    exe = claude_cli()
+    if not exe:
+        log.warning("claude --version: CLI not found")
+        return None
+    try:
+        proc = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=_claude_env(), cwd=tempfile.gettempdir(), timeout=60, creationflags=_NO_WINDOW)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log.warning("claude --version failed: %s", _safe(exc))
+        return None
+    lines = (proc.stdout or "").strip().splitlines()
+    version = lines[0].strip() if lines else ""
+    if proc.returncode != 0 or not version:
+        log.warning("claude --version failed (exit %s): %s", proc.returncode, _safe((proc.stderr or "").strip()[-200:]))
+        return None
+    if len(version) > 100 or not _VERSION_RE.match(version):
+        log.warning("claude --version: unexpected output %r", _safe(version))
+        return None
+    return version
+
+
+def extract_reported_model(data: Any) -> str | None:
+    """Model id the CLI reports: the key(s) of `modelUsage` in the JSON output (verified in B0, CLI 2.1.332).
+    Several models are sorted and joined with a comma; None when the field is missing or empty."""
+    usage = data.get("modelUsage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict) or not usage:
+        return None
+    return ",".join(sorted(str(k) for k in usage))
 
 
 FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$")
@@ -166,7 +214,8 @@ def _parse(response: Any, custom_id: str) -> dict[str, Any] | None:
     return _parse_text(choice.message.content, custom_id)
 
 
-def _one_openrouter(custom_id: str, params: dict[str, Any], stage: str) -> dict[str, Any] | None:
+def _one_openrouter(custom_id: str, params: dict[str, Any], stage: str, cli_version: str | None = None,
+                    calls: list | None = None) -> dict[str, Any] | None:
     try:
         response = client().chat.completions.create(**openrouter_kwargs(params))
     except openai.BadRequestError as exc:
@@ -183,7 +232,8 @@ def _one_openrouter(custom_id: str, params: dict[str, Any], stage: str) -> dict[
     if usage is not None:
         details = getattr(usage, "prompt_tokens_details", None)
         _log_usage(stage, params["model"], usage.prompt_tokens, usage.completion_tokens,
-                   (getattr(details, "cached_tokens", 0) or 0) if details else 0, 0, _cost(params["model"], usage))
+                   (getattr(details, "cached_tokens", 0) or 0) if details else 0, 0, _cost(params["model"], usage),
+                   provider="openrouter", reported_model=getattr(response, "model", None) or None)
     return _parse(response, custom_id)
 
 
@@ -199,28 +249,50 @@ def claude_command(params: dict[str, Any]) -> list[str]:
             "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"]
 
 
-def _one_claude(custom_id: str, params: dict[str, Any], stage: str) -> dict[str, Any] | None:
+def _one_claude(custom_id: str, params: dict[str, Any], stage: str, cli_version: str | None = None,
+                calls: list | None = None) -> dict[str, Any] | None:
     timeout = config.llm().get("timeout", 300)
+    requested = params["model"]
+
+    def record(reported: str | None, tokens: tuple[int, int, int, int] = (0, 0, 0, 0)) -> None:
+        # One llm_usage row per call, also for failures (then without tokens and without a reported model).
+        # Covered by the subscription, so nothing is billed per call (the CLI's total_cost_usd is a list-price
+        # equivalent, not a charge).
+        _log_usage(stage, requested, *tokens, 0.0, provider="claude", reported_model=reported,
+                   cli_version=cli_version)
+        if calls is not None:
+            calls.append((requested, reported))
+
     try:
         # cwd outside the project so no CLAUDE.md is picked up; the prompt goes in on stdin.
         proc = subprocess.run(claude_command(params), input=params["user"], capture_output=True, text=True,
-                              encoding="utf-8", env=_claude_env(), cwd=tempfile.gettempdir(), timeout=timeout,
+                              encoding="utf-8", errors="replace", env=_claude_env(), cwd=tempfile.gettempdir(),
+                              timeout=timeout,
                               creationflags=_NO_WINDOW)
     except subprocess.TimeoutExpired:
         log.error("request %s timed out after %ss", custom_id, timeout)
+        record(None)
         return None
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         log.error("request %s failed (exit %s): %s", custom_id, proc.returncode,
                   (proc.stderr or proc.stdout).strip()[-500:])
+        record(None)
         return None
+    if not isinstance(data, dict):
+        log.error("request %s failed (exit %s): unexpected JSON output", custom_id, proc.returncode)
+        record(None)
+        return None
+    # Readable JSON (also is_error): tokens from `usage`, reported model from the keys of `modelUsage` (architektur 13.7 L6).
     usage = data.get("usage") or {}
-    if usage:
-        # Covered by the subscription, so nothing is billed per call (the CLI's total_cost_usd is a list-price
-        # equivalent, not a charge).
-        _log_usage(stage, params["model"], usage.get("input_tokens", 0), usage.get("output_tokens", 0),
-                   usage.get("cache_read_input_tokens", 0), usage.get("cache_creation_input_tokens", 0), 0.0)
+    keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    if not isinstance(usage, dict) or any(
+            isinstance(usage.get(k, 0), bool) or not isinstance(usage.get(k, 0), int) for k in keys):
+        log.error("request %s failed (exit %s): unexpected usage field", custom_id, proc.returncode)
+        record(None)
+        return None
+    record(extract_reported_model(data), tuple(usage.get(k, 0) for k in keys))
     if data.get("is_error") or data.get("subtype") != "success":
         log.error("request %s failed (%s): %s", custom_id, data.get("api_error_status") or data.get("subtype"),
                   str(data.get("result", ""))[:500])
@@ -234,22 +306,50 @@ def _one_claude(custom_id: str, params: dict[str, Any], stage: str) -> dict[str,
 
 # --- shared ------------------------------------------------------------------------------------------------------
 
+def _warn_models(stage: str, calls: list[tuple[str, str | None]]) -> None:
+    """One summary warning per stage (not per call): reported model differs from the requested one (exact match)
+    or is missing. Never aborts the run."""
+    missing = sum(1 for _, rep in calls if rep is None)
+    other = [rep for req, rep in calls if rep is not None and rep != req]
+    if missing or other:
+        expected = sorted({req for req, _ in calls})
+        log.warning("%s: of %d calls, %d reported a different model (%s; requested: %s) and %d reported no model id",
+                    stage, len(calls), len(other),
+                    ", ".join(_safe(o) for o in sorted(set(other))) or "-", ", ".join(expected), missing)
+
+
 def run(requests: dict[str, dict[str, Any]], stage: str) -> dict[str, dict[str, Any]]:
     if not requests:
         return {}
     provider = config.llm_provider()
     # Fail fast on a missing key / CLI instead of once per request.
+    version_start: str | None = None
     if provider == "claude":
         check_claude()
         one = _one_claude
+        version_start = claude_version()
+        _log_version(stage, "start", provider, version_start)
     elif provider == "openrouter":
         client()
         one = _one_openrouter
+        log.warning("%s: llm.provider is openrouter, not claude; no CLI version or Claude model id is recorded",
+                    stage)
     else:
         raise LLMSetupError(f"unknown llm.provider {provider!r} (expected claude, openrouter or none)")
     workers = config.llm().get("concurrency", 8)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = pool.map(lambda kv: (kv[0], one(kv[0], kv[1], stage)), requests.items())
+    calls: list[tuple[str, str | None]] = []  # (requested model, reported model) per call
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda kv: (kv[0], one(kv[0], kv[1], stage, version_start, calls)),
+                                    requests.items()))
+    finally:
+        if provider == "claude":
+            version_end = claude_version()
+            _log_version(stage, "end", provider, version_end)
+            if version_end != version_start:
+                log.warning("Claude CLI version changed during stage %s: %s -> %s", stage, _safe(version_start),
+                            _safe(version_end))
+            _warn_models(stage, calls)
     out = {cid: parsed for cid, parsed in results if parsed is not None}
     if len(out) < len(requests):
         log.warning("%s: %d of %d requests failed", stage, len(requests) - len(out), len(requests))
