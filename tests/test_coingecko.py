@@ -451,7 +451,7 @@ def test_review1_throttle_uses_callable_interval(monkeypatch):
     http._host_last.clear()
     http._throttle("api.coingecko.com")
     http._throttle("api.coingecko.com")
-    assert waits and 0 < waits[-1] <= 2.2
+    assert waits and 0 < waits[-1] <= 2.2 + 1e-6  # float rounding when time.monotonic() does not advance (Windows)
     _env(monkeypatch)  # key removed in the same process: the longer interval applies
     waits.clear()
     http._throttle("api.coingecko.com")
