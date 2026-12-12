@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 # Minimum seconds between requests per host (free-tier friendly).
 HOST_INTERVALS = {
     # keyless CoinGecko allows ~10 calls/min; a free demo key (COINGECKO_DEMO_API_KEY) allows 30/min
+    "pro-api.coingecko.com": 0.5,
     "api.coingecko.com": 2.2 if config.env("COINGECKO_DEMO_API_KEY") else 6.5,
     "oauth.reddit.com": 0.7,
     "api.bsky.app": 0.5,
