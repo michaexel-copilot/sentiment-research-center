@@ -108,7 +108,7 @@ This registers three tasks:
 - stocks, Mon–Fri at 23:45 local
 - universe refresh, weekly
 
-Logs go to `data/logs/`.
+Logs go to `data/logs/`. The HTTP cache of the raw API answers (`cache/http`) lives on a development machine in `W:\appdata\sentiment-research-center\cache` (central data folder, see `C:\work\datenquellen.md`); `SRC_CACHE_DIR` overrides it. On the server (`SRC_HOME` set) and without drive W: the path `paths.cache` from `config/settings.yaml` applies (`data/cache`).
 
 ## Validation
 

@@ -40,7 +40,22 @@ def weights() -> dict[str, Any]:
     return yaml.safe_load((CONFIG_DIR / "weights.yaml").read_text(encoding="utf-8"))
 
 
+CENTRAL_APPDATA = Path(r"W:\appdata")
+
+
 def path(key: str) -> Path:
+    if key == "cache":
+        # HTTP cache of the raw API answers: on a development machine it lives on the central data drive
+        # (W:\appdata\sentiment-research-center\cache, see C:\work\datenquellen.md). SRC_CACHE_DIR overrides it;
+        # with SRC_HOME set (server) or without drive W: the path from settings.yaml applies.
+        if os.environ.get("SRC_CACHE_DIR"):
+            p = Path(os.environ["SRC_CACHE_DIR"])
+            p.parent.mkdir(parents=True, exist_ok=True)
+            return p
+        if "SRC_HOME" not in os.environ and CENTRAL_APPDATA.is_dir():
+            p = CENTRAL_APPDATA / "sentiment-research-center" / "cache"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            return p
     p = PROJECT_ROOT / settings()["paths"][key]
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
